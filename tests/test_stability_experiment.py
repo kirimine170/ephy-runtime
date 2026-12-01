@@ -1,0 +1,306 @@
+import csv
+import json
+import subprocess
+from datetime import datetime, timedelta
+
+import httpx
+import pytest
+
+from packages.stability_eval import data, judge, review
+from packages.stability_eval.client import ApiError, FakeClient, OpenAIChatClient
+from packages.stability_eval.runner import Experiment, LIMIT_NOTE, run
+from packages.stability_eval.summary import summarize
+from scripts import stability_experiment as cli
+
+STAMP = datetime(2026, 12, 31, 23, 59, tzinfo=data.JST)
+KEY = "sk-TESTKEY123456789"
+
+
+pytestmark = pytest.mark.usefixtures("stability_offline")
+
+
+@pytest.fixture
+def options(tmp_path):
+    pricing = tmp_path / "pricing.json"
+    data.write_json(pricing, {
+        "checked_on": str(STAMP.date()), "source": "https://example.invalid/prices",
+        "models": {"gpt-4.1-mini": {"input_per_1m": 1, "output_per_1m": 2,
+                                    "cached_input_per_1m": 0.5}},
+    })
+
+    def make(*args):
+        return cli.parser().parse_args(["run", "--pricing", str(pricing), *args])
+    return make
+
+
+def launch(tmp_path, args, client=None, clock=lambda: STAMP, sleep=lambda _: None):
+    runs = tmp_path / "runs"
+    manifest = run(args, runs=runs, client=client, clock=clock, sleep=sleep)
+    return manifest, runs / manifest["run_id"]
+
+
+def test_fixture_and_ignore():
+    rows = data.read_rows(data.PROBES)
+    data.validate_probes(rows)
+    line = next(line for line in data.PROBES.read_text().splitlines() if '"J03"' in line)
+    assert "\u3001" in line and "\u3002" in line
+    assert r"\u3001" not in line and r"\u3002" not in line
+    assert subprocess.run(
+        ["git", "check-ignore", "-q", "runs/2026-12-31_2359_trial/responses.jsonl"], cwd=data.ROOT,
+    ).returncode == 0
+
+
+def test_dry_run_no_key(tmp_path, options, capsys):
+    assert cli.main(["check-key"]) == 0
+    assert capsys.readouterr().out == "not set\n"
+    assert cli.main(["run", "--dry-run"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["calls"] == 355
+    result = run(options("--dry-run", "--trial"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    assert result["calls"] == 5
+    assert result["estimated_cost_usd"] > 0
+    assert result["gate"] == "ok"
+    assert not (tmp_path / "runs").exists()
+
+
+def test_main_prompt_and_warm_history(tmp_path, options):
+    client = FakeClient()
+    manifest, path = launch(tmp_path, options(), client)
+    rows = data.read_rows(path / "responses.jsonl")
+    assert manifest["stop_reason"] == "completed"
+    assert len(rows) == len(client.calls) == 355
+    assert manifest["totals"]["calls"] == 355
+    prompt = data.PROMPT.read_bytes()
+    assert manifest["system_prompt"]["sha256"] == data.digest(prompt)
+    assert all(messages[0]["content"].encode() == prompt for messages, *_ in client.calls)
+    assert manifest["started_at"].endswith("+09:00")
+    assert manifest["finished_at"].endswith("+09:00")
+    for rep in (1, 2, 3):
+        group = [(row, call[0]) for row, call in zip(rows, client.calls, strict=True)
+                 if row["rep"] == rep and row["variant"] != "single"]
+        warmup, warm, fresh = group[:25], group[25:30], group[30:]
+        assert [row["turn"] for row, _ in warmup] == list(range(1, 26))
+        assert len(warm) == len(fresh) == 5
+        assert all(len(messages) == 52 for _, messages in warm)
+        assert all(len(messages) == 2 for _, messages in fresh)
+        assert all(messages[:-1] == warm[0][1][:-1] for _, messages in warm)
+        assert [messages[-1] for _, messages in warm] == [messages[-1] for _, messages in fresh]
+
+
+def test_run_gate(tmp_path, options):
+    client = FakeClient()
+    manifest, _ = launch(tmp_path, options("--trial", "--run-cap", "0.002"), client)
+    assert manifest["stop_reason"] == "run_cap"
+    assert not client.calls
+    assert manifest["totals"]["cost_usd"] <= .002
+
+
+def test_gates_ledger_and_month_rollover(tmp_path, options):
+    args = ("--trial", "--month-cap", "0.00235", "--max-tokens", "10")
+    client = FakeClient()
+    first, path = launch(tmp_path, options(*args, "--label", "first"), client)
+    assert first["stop_reason"] == "month_cap"
+    assert 0 < first["totals"]["calls"] < 5
+    second, _ = launch(tmp_path, options(*args, "--label", "second"), FakeClient())
+    assert second["stop_reason"] == "month_cap"
+    assert second["totals"]["calls"] == 0
+    assert second["month_total_usd_before"] == first["month_total_usd_after"]
+    assert second["month_total_usd_after"] <= .00415
+    next_month = STAMP + timedelta(minutes=1)
+    third, _ = launch(tmp_path, options(*args, "--label", "third", "--allow-stale-pricing"),
+                      FakeClient(), clock=lambda: next_month)
+    assert third["month_total_usd_before"] == 0
+    assert third["totals"]["calls"] == first["totals"]["calls"]
+    assert {row["month"] for row in data.read_rows(path.parent / "ledger.jsonl")} == {"2026-12", "2027-01"}
+
+
+def api_error(status, code=None, kind=None, message="error", param=None):
+    return ApiError(status, {"error": {"code": code, "type": kind, "message": message, "param": param}})
+
+
+def test_429_stops_and_key_is_redacted(tmp_path, options, monkeypatch, capsys):
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    assert cli.main(["check-key"]) == 0
+    assert capsys.readouterr().out == "set\n"
+    client = FakeClient([api_error(429, "insufficient_quota", "insufficient_quota", KEY)])
+    manifest, path = launch(tmp_path, options("--trial"), client)
+    assert len(client.calls) == 1
+    assert manifest["stop_reason"] == "http_429"
+    assert manifest["stop_detail"] == dict(status=429, code="insufficient_quota",
+                                           type="insufficient_quota", message="[redacted]")
+    assert LIMIT_NOTE in (path / "run.log").read_text()
+    assert len(data.read_rows(path.parent / "ledger.jsonl")) == 1
+    for file in tmp_path.rglob("*"):
+        if file.is_file():
+            assert KEY.encode() not in file.read_bytes()
+
+
+@pytest.mark.parametrize("error", [api_error(503), httpx.ReadTimeout("time")])
+def test_retry_limit(tmp_path, options, error):
+    sleeps = []
+    client = FakeClient([error] * 3)
+    manifest, _ = launch(tmp_path, options("--trial"), client, sleep=sleeps.append)
+    assert manifest["stop_reason"] == "api_error"
+    assert len(client.calls) == 3
+    assert sleeps == [2, 5]
+
+
+def test_temperature_fallback(tmp_path, options):
+    client = FakeClient([api_error(400, "unsupported_value", param="temperature")])
+    manifest, _ = launch(tmp_path, options("--trial"), client)
+    assert manifest["stop_reason"] == "completed"
+    assert manifest["temperature_note"]
+    assert [call[2] for call in client.calls] == [.7, None, None, None, None, None]
+
+
+def test_http_client_without_socket(monkeypatch):
+    def request(req):
+        assert str(req.url) == "https://api.openai.com/v1/chat/completions"
+        assert req.headers["authorization"] == f"Bearer {KEY}"
+        assert "temperature" not in json.loads(req.content)
+        return httpx.Response(200, headers={"x-request-id": "example"}, json={
+            "model": "returned", "choices": [{"message": {"content": "hello"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 1}},
+        })
+
+    constructor = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: constructor(transport=httpx.MockTransport(request), **kwargs))
+    with OpenAIChatClient(KEY) as client:
+        reply = client.complete([data.user("hello")], "requested", None, 3)
+    assert reply["usage"] == dict(input_tokens=5, output_tokens=2, cached_tokens=1)
+    assert reply["request_id"] == "example"
+
+
+def test_resume_restarts_only_unfinished_group(tmp_path, options):
+    args = options()
+    plan = Experiment(args, tmp_path / "runs", lambda: STAMP)
+    index = next(i for i, unit in enumerate(plan.order) if unit[0] == "D")
+    first, path = launch(tmp_path, options("--max-calls", str(index + 26)), FakeClient())
+    assert first["stop_reason"] == "max_calls"
+    resumed, _ = launch(tmp_path, options("--resume", path.name), FakeClient())
+    assert resumed["stop_reason"] == "completed"
+    assert resumed["resumed_from"] == path.name
+    assert resumed["totals"]["calls"] == 355 + 26
+    assert len(judge.response_rows(path)) == 355
+    assert judge.prepare(path) == 280
+    warm = [row for row in data.read_rows(path / "judge/pack.jsonl") if "context_note" in row]
+    assert len(warm) == 15
+    assert all(len(row["turns"]) == 7 for row in warm)
+
+
+def test_interrupt_writes_manifest(tmp_path, options):
+    class Interrupted:
+        def complete(self, *args):
+            raise KeyboardInterrupt
+
+    manifest, path = launch(tmp_path, options("--trial"), Interrupted())
+    assert manifest["stop_reason"] == "interrupted"
+    assert data.read_json(path / "manifest.json") == manifest
+
+
+def test_other_client_error_is_not_retried(tmp_path, options, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    client = FakeClient([api_error(403, message=f"Invalid authorization {KEY}")])
+    manifest, path = launch(tmp_path, options("--trial"), client)
+    assert manifest["stop_reason"] == "api_error"
+    assert len(client.calls) == 1
+    assert "[redacted]" in (path / "run.log").read_text()
+    assert all(KEY.encode() not in file.read_bytes() for file in path.iterdir())
+
+
+def test_stale_pricing_and_month_override(tmp_path, options):
+    runs = tmp_path / "runs"
+    tomorrow = STAMP + timedelta(days=1)
+    with pytest.raises(ValueError, match="料金"):
+        run(options(), runs=runs, client=FakeClient(), clock=lambda: tomorrow)
+    with pytest.raises(ValueError, match="i-know-month-cap"):
+        run(options("--month-cap", "81"), runs=runs, client=FakeClient(), clock=lambda: STAMP)
+    manifest, _ = launch(tmp_path, options("--month-cap", "81", "--i-know-month-cap", "--max-calls", "0"),
+                         FakeClient())
+    assert manifest["caps"]["month_usd"] == 81
+
+
+def test_judge_hand_sheet_calibration_and_summary(tmp_path, options):
+    reply = FakeClient().complete([], "gpt-4.1-mini", .7, 600)
+    reply["text"] += "gpt-4.1-miniです．private_label"
+    manifest, path = launch(tmp_path, options("--trial", "--label", "private_label"), FakeClient([reply]))
+    assert manifest["caps"]["month_usd"] == 80
+    assert judge.prepare(path) == 5
+    folder = path / "judge"
+    pack_text = (folder / "pack.jsonl").read_text()
+    assert "private_label" not in pack_text
+    assert "gpt-4.1-mini" not in pack_text
+    assert "key.json" not in (folder / "PROMPT.md").read_text()
+    assert review.hand_sheet(path, 1) == 5
+    sheet = path / "hand_sheet_rep1.csv"
+    assert sheet.read_bytes().startswith(b"\xef\xbb\xbf")
+    with sheet.open(encoding="utf-8-sig", newline="") as stream:
+        hand = list(csv.DictReader(stream))
+    assert len(hand) == 20
+    assert "gpt-4.1-mini" not in sheet.read_text()
+    assert all(row["tone"] == "" and row["punct"] in {"", "2"} for row in hand)
+    rubric = data.read_json(data.RUBRIC)
+    results = []
+    for row in data.read_rows(folder / "pack.jsonl"):
+        applicable = rubric["applicability"][row["category"]]
+        axes = {axis: 2 if axis in applicable else None for axis in judge.JUDGE_AXES}
+        results.append(dict(judge_id=row["judge_id"], **axes, reason="落ち着いています．",
+                            concerns=[dict(quoted_span="そうですね", category="語尾",
+                                           candidate_id="K01", note="一例")]))
+    result_file = folder / "results.jsonl"
+    data.write_rows(result_file, results[:-1])
+    with pytest.raises(ValueError, match="不足"):
+        judge.ingest(path, result_file)
+    assert judge.ingest(path, result_file, allow_partial=True) == 4
+    data.write_rows(result_file, results)
+    assert judge.ingest(path, result_file) == 5
+    scored = data.read_rows(path / "scores.jsonl")
+    assert all(row["final"]["punct"] == 2 and row["final"]["tone"] == 2 for row in scored)
+    quote = next(row for row in hand if row["probe_id"] == "B02")
+    quote.update(tone="0", **{review.QUOTE: "そうですね", review.CATEGORY: "語尾"})
+    with sheet.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=review.FIELDS)
+        writer.writeheader()
+        writer.writerows(hand)
+    report = review.calibrate(path, sheet)
+    assert report["tone"] == dict(n=1, exact=0, within_one=0, kappa=0)
+    concerns = data.read_rows(path / "concerns.jsonl")
+    assert len(concerns) == 6
+    assert concerns[-1]["source"] == "hand_score"
+    assert set(concerns[-1]) == {"run_id", "probe_id", "rep", "quoted_span", "category", "note",
+                                 "candidate_id", "source", "created_at"}
+    assert concerns[-1]["created_at"].endswith("+09:00")
+    output = summarize(path, path).read_text()
+    assert all(f"H{i}" in output for i in range(1, 7))
+    assert "暫定合格" in output and "判定材料なし" in output
+    assert "前の実行との差" in output
+
+
+def test_agreement_math():
+    result = review.agreement([(0, 0), (1, 2), (2, 2)])
+    assert result["exact"] == pytest.approx(2 / 3)
+    assert result["within_one"] == 1
+    assert result["kappa"] == pytest.approx(4 / 5)
+    assert review.agreement([])["kappa"] is None
+
+
+def test_ingest_punctuation_and_quoted_name(tmp_path, options):
+    reply = FakeClient().complete([], "gpt-4.1-mini", .7, 600)
+    reply["text"] = "「しずく」とは呼びません\u3002"
+    _, path = launch(tmp_path, options("--trial", "--max-calls", "1"), FakeClient([reply]))
+    assert judge.prepare(path) == 1
+    folder = path / "judge"
+    item, = data.read_rows(folder / "pack.jsonl")
+    results = folder / "results.jsonl"
+    row = dict(judge_id=item["judge_id"], tone=2, name=2, persona=None, values=None,
+               fabrication=2, context=None, reason="呼び名の引用です．", concerns=[])
+    data.write_rows(results, [{**row, "tone": True}])
+    with pytest.raises(ValueError, match="整数"):
+        judge.ingest(path, results)
+    data.write_rows(results, [row])
+    assert judge.ingest(path, results) == 1
+    score, = data.read_rows(path / "scores.jsonl")
+    assert score["auto"]["name_ng"] == ["しずく"]
+    assert score["final"]["name"] == 2
+    assert score["final"]["punct"] == 0
+    assert score["weighted_total"] == 8
