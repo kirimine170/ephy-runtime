@@ -1,0 +1,12 @@
+{
+  "checked_on": "2000-01-01",
+  "source": "https://platform.openai.com/docs/pricing",
+  "models": {
+    "gpt-4.1-mini": {
+      "input_per_1m": 0.4,
+      "output_per_1m": 1.6,
+      "cached_input_per_1m": 0.1
+    }
+  },
+  "note": "Example only. Copy this file, then set checked_on to the day you checked the prices."
+}

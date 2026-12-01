@@ -1,3 +1,5 @@
+import socket
+
 import pytest
 
 import packages.config_core.loader as loader_module
@@ -14,3 +16,13 @@ def isolate_local_config_overrides(monkeypatch, tmp_path_factory):
         yield
     finally:
         loader_module.load_app_config.cache_clear()
+
+
+@pytest.fixture
+def stability_offline(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("stability experiment tests must not open sockets")
+
+    for name in ("socket", "socketpair", "create_connection", "getaddrinfo"):
+        monkeypatch.setattr(socket, name, fail)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
