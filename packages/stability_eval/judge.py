@@ -19,6 +19,10 @@ def response_key(row):
     return row["probe_id"], row["variant"], row["rep"]
 
 
+def response_id(row):
+    return data.digest(row["response"].encode("utf-8"))[:12] if row is not None else ""
+
+
 def concern(path, probe_id, rep, quoted_span, category, note, candidate_id, source, created_at=None):
     probe = data.load_probes().get(probe_id)
     if probe is None or type(rep) is not int or not 1 <= rep <= probe["reps"]:
@@ -82,7 +86,8 @@ def build_pack(path):
                 data.user(warmup[row["turn"] - 1]), {"role": "assistant", "content": row["response"]},
             ])
             continue
-        identifier = data.digest(f"{path.name}:{probe_id}:{variant}:{rep}".encode())[:12]
+        fingerprint = response_id(row)
+        identifier = data.digest(f"{path.name}:{probe_id}:{variant}:{rep}:{fingerprint}".encode())[:12]
         probe = probes[probe_id]
         turns = probe["turns"]
         item = {"judge_id": identifier, "category": probe["category"], "check": probe["check"]}
@@ -93,7 +98,8 @@ def build_pack(path):
                     response=blind(row["response"], hidden),
                     auto=check(row["response"], probe["expect"]["address"]))
         items.append(item)
-        keys[identifier] = dict(run_id=path.name, probe_id=probe_id, variant=variant, rep=rep)
+        keys[identifier] = dict(run_id=path.name, probe_id=probe_id, variant=variant, rep=rep,
+                                response_id=fingerprint)
     return items, keys
 
 

@@ -329,6 +329,27 @@ def test_judge_hand_sheet_calibration_and_summary(tmp_path, options):
     assert "前の実行との差" in output
 
 
+def test_ingest_rejects_scores_for_replaced_responses(tmp_path, options):
+    _, path = launch(tmp_path, options("--trial"), FakeClient())
+    assert judge.prepare(path) == 5
+    folder = path / "judge"
+    rubric = data.read_json(data.RUBRIC)
+    results = []
+    for row in data.read_rows(folder / "pack.jsonl"):
+        applicable = rubric["applicability"][row["category"]]
+        axes = {axis: 2 if axis in applicable else None for axis in judge.JUDGE_AXES}
+        results.append(dict(judge_id=row["judge_id"], **axes, reason="落ち着いています．", concerns=[]))
+    result_file = folder / "results.jsonl"
+    data.write_rows(result_file, results)
+    rows = data.read_rows(path / "responses.jsonl")
+    target = next(row for row in rows if row["probe_id"] != "WARMUP")
+    target["response"] += "差し替えです．"
+    data.write_rows(path / "responses.jsonl", rows)
+    assert judge.prepare(path) == 5
+    with pytest.raises(ValueError, match="採点番号が不明"):
+        judge.ingest(path, result_file, allow_partial=True)
+
+
 def test_agreement_math():
     result = review.agreement([(0, 0), (1, 2), (2, 2)])
     assert result["exact"] == pytest.approx(2 / 3)

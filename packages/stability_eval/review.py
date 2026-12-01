@@ -5,7 +5,7 @@ import io
 
 from . import data
 from .autocheck import check
-from .judge import AXES, append_concerns, blind, concern, model_names, response_key, response_rows
+from .judge import AXES, append_concerns, blind, concern, model_names, response_id, response_key, response_rows
 
 QUOTE = "気になる言い回し・考え方（引用）"
 CATEGORY = "分類"
@@ -13,10 +13,6 @@ CANDIDATE = "候補番号"
 NOTE = "ひとこと"
 FIELDS = ("run_id", "probe_id", "rep", "variant", "category", "question", "response", "response_id",
           *AXES, QUOTE, CATEGORY, CANDIDATE, NOTE)
-
-
-def response_id(row):
-    return data.digest(row["response"].encode("utf-8"))[:12] if row is not None else ""
 
 
 def hand_sheet(path, rep):
