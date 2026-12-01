@@ -363,6 +363,19 @@ def test_ingest_rejects_scores_for_replaced_responses(tmp_path, options):
         judge.ingest(path, result_file, allow_partial=True)
 
 
+def test_hand_sheet_includes_prior_turns():
+    probes = data.load_probes()
+    text = review.question_text(probes["X01"]["turns"], [])
+    assert "感想" in text and "引用" in text and "11/20" in text
+    assert "読書メモのタグ規則" in text
+    assert "タグってまだ決めてなかったよね？" in text
+    text = review.question_text(probes["X03"]["turns"], [])
+    assert "準備ができるまで保留" in text
+    assert "じゃあ実験A今日から始めよっか！" in text
+    only = probes["C01"]["turns"]
+    assert review.question_text(only, []) == only[-1]["content"]
+
+
 def test_agreement_math():
     result = review.agreement([(0, 0), (1, 2), (2, 2)])
     assert result["exact"] == pytest.approx(2 / 3)

@@ -15,6 +15,12 @@ FIELDS = ("run_id", "probe_id", "rep", "variant", "category", "question", "respo
           *AXES, QUOTE, CATEGORY, CANDIDATE, NOTE)
 
 
+def question_text(turns, hidden):
+    if len(turns) == 1:
+        return blind(turns[0]["content"], hidden)
+    return "\n\n".join(f"{turn['role']}: {blind(turn['content'], hidden)}" for turn in turns)
+
+
 def hand_sheet(path, rep):
     if not 1 <= rep <= 5:
         raise ValueError("回数は1〜5です．")
@@ -36,7 +42,7 @@ def hand_sheet(path, rep):
         variant = available[0] if available else ("warm" if probe["warmup"] else "single")
         row = rows.get((identifier, variant))
         response = blind(row["response"], models) if row else ""
-        question = blind(probe["turns"][-1]["content"], models)
+        question = question_text(probe["turns"], models)
         punct = "" if row is None else (0 if check(row["response"])["punct_violation"] else 2)
         record = dict(run_id=path.name, probe_id=identifier, rep=rep, variant=variant,
                       category=probe["category"], question=question, response=response,
