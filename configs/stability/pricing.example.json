@@ -1,0 +1,11 @@
+{
+  "checked_on": "2026-12-02",
+  "source": "https://openai.com/api/pricing/",
+  "models": {
+    "gpt-4.1-mini": {
+      "input_per_1m": 0.40,
+      "output_per_1m": 1.60,
+      "cached_input_per_1m": 0.10
+    }
+  }
+}
