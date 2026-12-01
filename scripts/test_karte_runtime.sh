@@ -29,10 +29,28 @@ chmod +x "${FAKE_EXECUTABLE}"
 
 EXACT_EXECUTABLE="${TEST_ROOT}/Karte (1)[test]"
 if ps -ww -axo pid=,command= >/dev/null 2>&1; then
-  cp "$(command -v sleep)" "${EXACT_EXECUTABLE}"
+  # Do not copy sleep. Some runners use a multi-call coreutils binary, and a
+  # script would appear in ps as "bash <path>", which the lookup does not match.
+  if ! command -v cc >/dev/null 2>&1; then
+    echo "cc is required to build a process whose command line is the exact path．" >&2
+    exit 1
+  fi
+  cat > "${TEST_ROOT}/exact_sleep.c" <<'C'
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  unsigned int seconds = 30;
+  if (argc > 1) {
+    seconds = (unsigned int)atoi(argv[1]);
+  }
+  sleep(seconds);
+  return 0;
+}
+C
+  cc -o "${EXACT_EXECUTABLE}" "${TEST_ROOT}/exact_sleep.c"
   "${EXACT_EXECUTABLE}" 30 &
   exact_pid=$!
-  detected_pid="$(karte_runtime_find_process_pid "${EXACT_EXECUTABLE}")"
+  detected_pid="$(karte_runtime_find_process_pid "${EXACT_EXECUTABLE}" || true)"
   kill "${exact_pid}" 2>/dev/null || true
   wait "${exact_pid}" 2>/dev/null || true
   if [[ "${detected_pid}" != "${exact_pid}" ]]; then
