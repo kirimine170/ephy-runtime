@@ -217,6 +217,9 @@ class Experiment:
             self.attempts += 1
             try:
                 reply = client.complete(messages, self.model, self.used_temperature, self.max_tokens)
+            except KeyboardInterrupt:
+                self.record_cost(worst, billing_unknown=True)
+                raise
             except ApiError as error:
                 self.record_cost(0)
                 detail = {"status": error.status, "code": error.code,

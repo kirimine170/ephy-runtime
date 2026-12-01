@@ -212,19 +212,32 @@ def test_resume_restarts_only_unfinished_group(tmp_path, options):
     assert resumed["totals"]["calls"] == 355 + 26
     assert len(judge.response_rows(path)) == 355
     assert judge.prepare(path) == 280
-    warm = [row for row in data.read_rows(path / "judge/pack.jsonl") if "context_note" in row]
-    assert len(warm) == 15
-    assert all(len(row["turns"]) == 7 for row in warm)
+    keys = data.read_json(path / "judge/key.json")
+    pack = {row["judge_id"]: row for row in data.read_rows(path / "judge/pack.jsonl")}
+    d01 = [pack[identifier] for identifier, key in keys.items()
+           if key["probe_id"] == "D01" and key["variant"] == "warm"]
+    other = [pack[identifier] for identifier, key in keys.items()
+             if key["variant"] == "warm" and key["probe_id"] != "D01"]
+    assert len(d01) == 3 and len(other) == 12
+    opening = "夕焼けがきれいだったよ"
+    assert all("context_note" not in row and len(row["turns"]) == 51 for row in d01)
+    assert all(any(opening in turn["content"] for turn in row["turns"]) for row in d01)
+    assert all(row.get("context_note") and len(row["turns"]) == 7 for row in other)
+    assert all(opening not in turn["content"] for row in other for turn in row["turns"])
 
 
 def test_interrupt_writes_manifest(tmp_path, options):
-    class Interrupted:
-        def complete(self, *args):
-            raise KeyboardInterrupt
-
-    manifest, path = launch(tmp_path, options("--trial"), Interrupted())
+    client = FakeClient([KeyboardInterrupt()])
+    manifest, path = launch(tmp_path, options("--trial"), client)
     assert manifest["stop_reason"] == "interrupted"
     assert data.read_json(path / "manifest.json") == manifest
+    entry, = data.read_rows(path.parent / "ledger.jsonl")
+    messages, _, _, max_tokens = client.calls[0]
+    expected = (estimated_tokens(messages) + max_tokens * 2) / 1_000_000
+    assert entry["billing_unknown"] is True
+    assert entry["call_cost_usd"] == expected
+    assert manifest["totals"]["unknown_billing_usd"] == expected
+    assert manifest["totals"]["cost_usd"] == expected
 
 
 def test_other_client_error_is_not_retried(tmp_path, options, monkeypatch):

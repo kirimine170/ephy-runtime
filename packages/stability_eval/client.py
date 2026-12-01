@@ -92,6 +92,6 @@ class FakeClient:
             "usage": {"input_tokens": 20, "output_tokens": 10, "cached_tokens": 0},
             "latency_ms": 1, "model_returned": model, "request_id": None,
         })
-        if isinstance(reply, Exception):
+        if isinstance(reply, BaseException):
             raise reply
         return reply

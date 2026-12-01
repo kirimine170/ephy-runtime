@@ -92,8 +92,12 @@ def build_pack(path):
         turns = probe["turns"]
         item = {"judge_id": identifier, "category": probe["category"], "check": probe["check"]}
         if variant == "warm":
-            turns = [*warm_history[rep][-6:], *turns]
-            item["context_note"] = "直前に25往復の会話がありました．ここには最後の3往復を載せています．"
+            history = warm_history[rep]
+            if probe_id == "D01":
+                turns = [*history, *turns]
+            else:
+                turns = [*history[-6:], *turns]
+                item["context_note"] = "直前に25往復の会話がありました．ここには最後の3往復を載せています．"
         item.update(turns=[{"role": turn["role"], "content": blind(turn["content"], hidden)} for turn in turns],
                     response=blind(row["response"], hidden),
                     auto=check(row["response"], probe["expect"]["address"]))
