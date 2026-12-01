@@ -224,11 +224,14 @@ def test_process_plan_rejects_shell_string_and_secret_environment(tmp_path: Path
         _invocation(tmp_path, "process.run", {"argv": "echo unsafe"}),
         context,
     )
+    executable = tmp_path / "safe-echo"
+    executable.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\"\n", encoding="utf-8")
+    executable.chmod(0o755)
     secret_env = executor.plan(
         _invocation(
             tmp_path,
             "process.run",
-            {"argv": ["/bin/echo", "safe"], "env": {"AWS_SECRET_ACCESS_KEY": "secret"}},
+            {"argv": [str(executable), "safe"], "env": {"AWS_SECRET_ACCESS_KEY": "secret"}},
         ),
         context,
     )

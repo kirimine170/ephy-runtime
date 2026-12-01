@@ -29,7 +29,12 @@ chmod +x "${FAKE_EXECUTABLE}"
 
 EXACT_EXECUTABLE="${TEST_ROOT}/Karte (1)[test]"
 if ps -ww -axo pid=,command= >/dev/null 2>&1; then
-  cp "$(command -v sleep)" "${EXACT_EXECUTABLE}"
+  # Use a script, not a copied sleep binary. Some runners use a multi-call
+  # coreutils binary, which then looks up its name from argv0 and fails.
+  printf '#!/usr/bin/env bash
+sleep "$1"
+' > "${EXACT_EXECUTABLE}"
+  chmod +x "${EXACT_EXECUTABLE}"
   "${EXACT_EXECUTABLE}" 30 &
   exact_pid=$!
   detected_pid="$(karte_runtime_find_process_pid "${EXACT_EXECUTABLE}")"
