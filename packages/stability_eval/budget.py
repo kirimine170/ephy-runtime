@@ -45,14 +45,16 @@ def estimated_tokens(messages):
 
 
 def ledger_totals(path, month, run_id=None):
-    month_cost = run_cost = Decimal(0)
+    month_cost = run_cost = unknown_cost = Decimal(0)
     for row in read_rows(path):
         value = amount(row["call_cost_usd"])
         if row["month"] == month:
             month_cost += value
         if row["run_id"] == run_id:
             run_cost += value
-    return month_cost, run_cost
+            if row.get("billing_unknown"):
+                unknown_cost += value
+    return month_cost, run_cost, unknown_cost
 
 
 def gate(run_cost, month_cost, worst, run_cap, month_cap):

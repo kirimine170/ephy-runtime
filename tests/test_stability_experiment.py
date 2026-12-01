@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from packages.stability_eval import data, judge, review
+from packages.stability_eval.budget import estimated_tokens
 from packages.stability_eval.client import ApiError, FakeClient, OpenAIChatClient
 from packages.stability_eval.runner import Experiment, LIMIT_NOTE, run
 from packages.stability_eval.summary import summarize
@@ -95,6 +96,32 @@ def test_run_gate(tmp_path, options):
     assert manifest["totals"]["cost_usd"] <= .002
 
 
+@pytest.mark.parametrize("cap, reason", [("--run-cap", "run_cap"), ("--month-cap", "month_cap")])
+def test_timeout_estimates_count_toward_caps(tmp_path, options, cap, reason):
+    client = FakeClient([httpx.ReadTimeout("time")] * 3)
+    manifest, path = launch(tmp_path, options("--trial", cap, "0.008"), client)
+    assert manifest["stop_reason"] == reason
+    assert len(client.calls) == 2
+    entries = data.read_rows(path.parent / "ledger.jsonl")
+    messages, _, _, max_tokens = client.calls[0]
+    expected = (estimated_tokens(messages) + max_tokens * 2) / 1_000_000
+    assert [entry["call_cost_usd"] for entry in entries] == [expected, expected]
+    assert all(entry["billing_unknown"] is True for entry in entries)
+    assert 0 < manifest["totals"]["unknown_billing_usd"] == 2 * expected <= .008
+    assert manifest["totals"]["cost_usd"] == manifest["month_total_usd_after"] == 2 * expected
+
+
+@pytest.mark.parametrize("error, billed", [(httpx.ReadError("read"), True),
+                                            (httpx.ConnectError("connect"), False)])
+def test_transport_billing(tmp_path, options, error, billed):
+    manifest, path = launch(tmp_path, options("--trial"), FakeClient([error]))
+    assert manifest["stop_reason"] == "api_error"
+    entry, = data.read_rows(path.parent / "ledger.jsonl")
+    assert entry.get("billing_unknown", False) is billed
+    assert (entry["call_cost_usd"] > 0) is billed
+    assert manifest["totals"]["unknown_billing_usd"] == entry["call_cost_usd"]
+
+
 def test_gates_ledger_and_month_rollover(tmp_path, options):
     args = ("--trial", "--month-cap", "0.00235", "--max-tokens", "10")
     client = FakeClient()
@@ -129,7 +156,8 @@ def test_429_stops_and_key_is_redacted(tmp_path, options, monkeypatch, capsys):
     assert manifest["stop_detail"] == dict(status=429, code="insufficient_quota",
                                            type="insufficient_quota", message="[redacted]")
     assert LIMIT_NOTE in (path / "run.log").read_text()
-    assert len(data.read_rows(path.parent / "ledger.jsonl")) == 1
+    entry, = data.read_rows(path.parent / "ledger.jsonl")
+    assert entry["call_cost_usd"] == 0
     for file in tmp_path.rglob("*"):
         if file.is_file():
             assert KEY.encode() not in file.read_bytes()
@@ -143,6 +171,7 @@ def test_retry_limit(tmp_path, options, error):
     assert manifest["stop_reason"] == "api_error"
     assert len(client.calls) == 3
     assert sleeps == [2, 5]
+    assert (manifest["totals"]["cost_usd"] == 0) is isinstance(error, ApiError)
 
 
 def test_temperature_fallback(tmp_path, options):
@@ -239,6 +268,13 @@ def test_judge_hand_sheet_calibration_and_summary(tmp_path, options):
     assert len(hand) == 20
     assert "gpt-4.1-mini" not in sheet.read_text()
     assert all(row["tone"] == "" and row["punct"] in {"", "2"} for row in hand)
+    responses = data.read_rows(path / "responses.jsonl")
+    markdown = sheet.with_suffix(".md").read_text()
+    assert "| response_id |" in markdown
+    for row in responses:
+        digest = data.digest(row["response"].encode("utf-8"))[:12]
+        assert next(record for record in hand if record["probe_id"] == row["probe_id"])["response_id"] == digest
+        assert digest in markdown
     rubric = data.read_json(data.RUBRIC)
     results = []
     for row in data.read_rows(folder / "pack.jsonl"):
@@ -270,6 +306,23 @@ def test_judge_hand_sheet_calibration_and_summary(tmp_path, options):
     assert set(concerns[-1]) == {"run_id", "probe_id", "rep", "quoted_span", "category", "note",
                                  "candidate_id", "source", "created_at"}
     assert concerns[-1]["created_at"].endswith("+09:00")
+    concern_file = path / "concerns.jsonl"
+    before = concern_file.read_bytes()
+    responses[0]["response"] += "追記です．"
+    data.write_rows(path / "responses.jsonl", responses)
+    with pytest.raises(ValueError, match="応答が手採点シートと一致しません"):
+        review.calibrate(path, sheet)
+    assert concern_file.read_bytes() == before
+
+    with sheet.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=[field for field in review.FIELDS if field != "response_id"],
+                                extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(hand)
+    with pytest.raises(ValueError, match="response_id 列がありません"):
+        review.calibrate(path, sheet)
+    assert concern_file.read_bytes() == before
+
     output = summarize(path, path).read_text()
     assert all(f"H{i}" in output for i in range(1, 7))
     assert "暫定合格" in output and "判定材料なし" in output

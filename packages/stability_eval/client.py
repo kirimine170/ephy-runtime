@@ -50,6 +50,8 @@ class OpenAIChatClient:
             response = self.http.post("/chat/completions", json=payload)
         except httpx.TimeoutException:
             raise httpx.TimeoutException("API request timed out") from None
+        except httpx.ConnectError:
+            raise httpx.ConnectError("API connection failed") from None
         except httpx.RequestError:
             raise httpx.RequestError("API request failed") from None
         latency = round((time.monotonic() - start) * 1000)

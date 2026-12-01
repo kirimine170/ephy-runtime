@@ -171,7 +171,7 @@ class Experiment:
 
     def dry_plan(self):
         input_tokens = output_tokens = count = 0
-        month_cost, run_cost = ledger_totals(self.ledger, self.started.strftime("%Y-%m"), self.run_id)
+        month_cost, run_cost, _ = ledger_totals(self.ledger, self.started.strftime("%Y-%m"), self.run_id)
         projected = Decimal(0)
         result = None
         for unit in self.pending:
@@ -195,17 +195,20 @@ class Experiment:
                 "estimated_cost_usd": float(projected) if self.prices is not None else None,
                 "gate": result or ("ok" if self.prices is not None else "pricing_missing")}
 
-    def record_cost(self, value):
+    def record_cost(self, value, *, billing_unknown=False):
         ts = self.clock()
-        data.append_row(self.ledger, {"ts": ts.isoformat(), "run_id": self.run_id,
-                                      "call_cost_usd": float(value), "month": ts.strftime("%Y-%m")})
+        row = {"ts": ts.isoformat(), "run_id": self.run_id,
+               "call_cost_usd": float(value), "month": ts.strftime("%Y-%m")}
+        if billing_unknown:
+            row["billing_unknown"] = True
+        data.append_row(self.ledger, row)
         return ts
 
     def request(self, client, messages, sleep):
         worst = cost(self.prices, estimated_tokens(messages), self.max_tokens)
         retries = 0
         while True:
-            month_cost, run_cost = ledger_totals(self.ledger, self.clock().strftime("%Y-%m"), self.run_id)
+            month_cost, run_cost, _ = ledger_totals(self.ledger, self.clock().strftime("%Y-%m"), self.run_id)
             limit = gate(run_cost, month_cost, worst, self.run_cap, self.month_cap)
             if limit:
                 raise Stop(limit)
@@ -227,9 +230,15 @@ class Experiment:
                 if not 500 <= error.status <= 599 or retries == 2:
                     raise Stop("api_error", detail) from None
             except httpx.TimeoutException:
-                self.record_cost(0)
+                self.record_cost(worst, billing_unknown=True)
                 if retries == 2:
                     raise Stop("api_error", {"message": "API の応答が時間内に届きませんでした．"}) from None
+            except httpx.RequestError as error:
+                if isinstance(error, httpx.ConnectError):
+                    self.record_cost(0)
+                else:
+                    self.record_cost(worst, billing_unknown=True)
+                raise
             except Exception:
                 self.record_cost(0)
                 raise
@@ -241,7 +250,7 @@ class Experiment:
             sleep((2, 5)[retries])
             retries += 1
 
-    def save_manifest(self, key, reason, detail, finished, month_before, month_after, run_cost):
+    def save_manifest(self, key, reason, detail, finished, month_before, month_after, run_cost, unknown_cost):
         returned = list(dict.fromkeys(row["model"] for row in self.rows))
         manifest = {
             "run_id": self.run_id, "label": self.label, "mode": "trial" if self.trial else "main",
@@ -257,7 +266,7 @@ class Experiment:
             "totals": {"calls": len(self.rows), "attempts_this_session": self.attempts,
                        **{field: sum(row["usage"][field] for row in self.rows) for field in
                           ("input_tokens", "output_tokens", "cached_tokens")},
-                       "cost_usd": float(run_cost)},
+                       "cost_usd": float(run_cost), "unknown_billing_usd": float(unknown_cost)},
             "month_total_usd_before": float(month_before), "month_total_usd_after": float(month_after),
             "stop_reason": reason, "stop_detail": detail, "cumulative_cost_usd": float(run_cost),
             "resumed_from": self.args.resume, "seed": self.seed, "git_commit": self.commit,
@@ -272,10 +281,10 @@ class Experiment:
             self.path.mkdir()
         for name in ("responses.jsonl", "scores.jsonl", "concerns.jsonl"):
             (self.path / name).touch(exist_ok=True)
-        month_before, run_before = ledger_totals(self.ledger, self.started.strftime("%Y-%m"), self.run_id)
+        month_before, run_before, unknown_before = ledger_totals(self.ledger, self.started.strftime("%Y-%m"), self.run_id)
         self.commit = git_commit()
         # Leave enough state to resume even after an uncatchable process exit.
-        self.save_manifest(key, "interrupted", None, None, month_before, month_before, run_before)
+        self.save_manifest(key, "interrupted", None, None, month_before, month_before, run_before, unknown_before)
         reason, detail = "completed", None
         try:
             if client is None and not key:
@@ -310,8 +319,8 @@ class Experiment:
             reason, detail = "api_error", {"message": redact(str(error), key)}
         finally:
             finished = self.clock()
-            month_after, run_cost = ledger_totals(self.ledger, finished.strftime("%Y-%m"), self.run_id)
-            manifest = self.save_manifest(key, reason, detail, finished, month_before, month_after, run_cost)
+            month_after, run_cost, unknown_cost = ledger_totals(self.ledger, finished.strftime("%Y-%m"), self.run_id)
+            manifest = self.save_manifest(key, reason, detail, finished, month_before, month_after, run_cost, unknown_cost)
             with (self.path / "run.log").open("a", encoding="utf-8") as log:
                 if reason == "http_429":
                     log.write(LIMIT_NOTE + "\n")
