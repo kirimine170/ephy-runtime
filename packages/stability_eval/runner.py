@@ -13,10 +13,11 @@ from decimal import Decimal
 import httpx
 
 from . import data
-from .budget import amount, cost, estimated_tokens, gate, ledger_totals, load_pricing
+from .budget import amount, cost, estimated_tokens, gate, ledger_totals, load_pricing, worst_cost
 from .client import ApiError, OpenAIChatClient
 
 TRIAL = ("C01", "R01", "J03", "K01", "B02")
+TRIALS = {"v1": TRIAL, "m1": ("M-D01", "M-F02", "M-P02", "M-S03", "M-Y03")}
 LIMIT_NOTE = "予算の上限に届いた（または レート制限）．再試行はしません．"
 DEFAULT_MONTH_CAP = Decimal("80")
 
@@ -37,13 +38,14 @@ def redact(value, key):
     return value
 
 
-def units(probes, trial, seed):
+def units(probes, trial, seed, reps=None, probe_set="v1"):
     if trial:
-        result = [(probe, 1) for probe in TRIAL]
+        result = [(probe, 1) for probe in TRIALS[probe_set]]
     else:
         result = [(probe, rep) for probe, spec in probes.items() if not spec["warmup"]
-                  for rep in range(1, spec["reps"] + 1)]
-        result.extend(("D", rep) for rep in range(1, 4))
+                  for rep in range(1, min(spec["reps"], reps or spec["reps"]) + 1)]
+        if any(spec["warmup"] for spec in probes.values()):
+            result.extend(("D", rep) for rep in range(1, min(3, reps or 3) + 1))
     random.Random(seed).shuffle(result)
     return result
 
@@ -103,22 +105,35 @@ class Experiment:
         self.runs = runs
         self.clock = clock
         self.ledger = runs / "ledger.jsonl"
-        self.probes = data.load_probes()
-        self.warmup = data.read_json(data.WARMUP)
-        if len(self.warmup) != 25 or any(not isinstance(prompt, str) or not prompt for prompt in self.warmup):
-            raise ValueError("ウォームアップには25件の発話が必要です．")
-        prompt = data.PROMPT.read_bytes()
-        self.system = {"role": "system", "content": prompt.decode("utf-8")}
-        self.inputs = {
-            "system_prompt": {"path": str(data.PROMPT.relative_to(data.ROOT)), "sha256": data.digest(prompt)},
-            "probes": data.versioned(data.PROBES, "v1"),
-            "warmup": data.versioned(data.WARMUP, "warmup-v1"),
-            "rubric": data.versioned(data.RUBRIC, "rubric-v1"),
-        }
-        self.started = clock()
         self.previous = (data.read_json(data.run_path(args.resume, runs) / "manifest.json")
                          if args.resume else None)
         prior = self.previous or {}
+        self.probe_set = getattr(args, "probe_set", None) or prior.get("probes", {}).get("version", "v1")
+        self.probes = data.load_probes(self.probe_set)
+        self.warmup = data.read_json(data.WARMUP)
+        if len(self.warmup) != 25 or any(not isinstance(prompt, str) or not prompt for prompt in self.warmup):
+            raise ValueError("ウォームアップには25件の発話が必要です．")
+        prompt_path = (data.inside(args.prompt) if getattr(args, "prompt", None)
+                       else data.inside(prior["system_prompt"]["path"]) if prior else data.PROMPT)
+        prompt = prompt_path.read_bytes()
+        self.prompt_text = prompt.decode("utf-8")
+        rubric_name = getattr(args, "rubric", None) or prior.get("rubric", {}).get("version", "rubric-v1")
+        if rubric_name not in data.RUBRICS:
+            raise ValueError("採点表は rubric-v1 か rubric-v2 です．")
+        self.inputs = {
+            "system_prompt": {"path": str(prompt_path.relative_to(data.ROOT)), "sha256": data.digest(prompt)},
+            "probes": data.versioned(data.PROBE_SETS[self.probe_set], self.probe_set),
+            "warmup": data.versioned(data.WARMUP, "warmup-v1"),
+            "rubric": data.versioned(data.RUBRICS[rubric_name], rubric_name),
+        }
+        self.relations = None
+        if data.RELATION_SLOT in self.prompt_text:
+            self.relations = data.read_json(data.RELATIONS)
+            self.inputs["relations"] = data.versioned(data.RELATIONS, "relations-v1")
+        self.reps = getattr(args, "reps", None) or prior.get("reps_cap")
+        if self.reps is not None and self.reps < 1:
+            raise ValueError("回数の上限は1以上です．")
+        self.started = clock()
         self.trial = prior.get("mode") == "trial" if self.previous else args.trial
         self.model = args.model or prior.get("model_requested", "gpt-4.1-mini")
         self.max_tokens = args.max_tokens if args.max_tokens is not None else prior.get("max_tokens", 600)
@@ -143,7 +158,7 @@ class Experiment:
         self.run_id = args.resume or f"{self.started:%Y-%m-%d_%H%M}_{self.label}"
         self.path = runs / self.run_id
         self.rows = data.read_rows(self.path / "responses.jsonl") if self.previous else []
-        self.order = units(self.probes, self.trial, self.seed)
+        self.order = units(self.probes, self.trial, self.seed, self.reps, self.probe_set)
         self.attempts = 0
         self.temperature_note = prior.get("temperature_note")
         self.used_temperature = None if self.temperature_note else self.temperature
@@ -151,13 +166,21 @@ class Experiment:
             if prior["stop_reason"] == "completed":
                 raise ValueError("この実行は完了しています．")
             settings = {**self.inputs, "model_requested": self.model, "max_tokens": self.max_tokens,
-                        "temperature": self.temperature, "seed": self.seed}
-            if any(prior[name] != value for name, value in settings.items()):
+                        "temperature": self.temperature, "seed": self.seed, "reps_cap": self.reps}
+            if any(prior.get(name) != value for name, value in settings.items()):
                 raise ValueError("再開時はモデル，生成設定，入力ファイルをそろえてください．")
         finished = {unit for unit, batches in unit_rows(self.rows).items()
                     if any(len(batch) == (35 if unit[0] == "D" else 1) for batch in batches.values())}
         self.pending = [unit for unit in self.order if unit not in finished]
         self.partial = unit_rows(self.rows).keys() - finished
+
+    def system_for(self, identifier):
+        if self.relations is None:
+            return {"role": "system", "content": self.prompt_text}
+        relation = self.probes.get(identifier, {}).get("relation", "default")
+        layer = "\n".join(f"{name}: {value}" for name, value in self.relations[relation].items()
+                          if name != "label")
+        return {"role": "system", "content": self.prompt_text.replace(data.RELATION_SLOT, layer)}
 
     def clear_partial_scores(self, unit):
         if unit not in self.partial:
@@ -177,9 +200,9 @@ class Experiment:
         for unit in self.pending:
             history = []
             for identifier, _, _, _, turns in calls_for(unit, self.probes, self.warmup, history):
-                estimate = estimated_tokens([self.system, *turns])
+                estimate = estimated_tokens([self.system_for(identifier), *turns])
                 if self.prices is not None:
-                    worst = cost(self.prices, estimate, self.max_tokens)
+                    worst = worst_cost(self.prices, estimate, self.max_tokens)
                     result = result or gate(run_cost + projected, month_cost + projected, worst,
                                             self.run_cap, self.month_cap)
                     projected += worst
@@ -205,7 +228,7 @@ class Experiment:
         return ts
 
     def request(self, client, messages, sleep):
-        worst = cost(self.prices, estimated_tokens(messages), self.max_tokens)
+        worst = worst_cost(self.prices, estimated_tokens(messages), self.max_tokens)
         retries = 0
         while True:
             month_cost, run_cost, _ = ledger_totals(self.ledger, self.clock().strftime("%Y-%m"), self.run_id)
@@ -267,12 +290,14 @@ class Experiment:
                      "max_calls": self.args.max_calls},
             "started_at": self.started.isoformat(), "finished_at": finished.isoformat() if finished else None,
             "totals": {"calls": len(self.rows), "attempts_this_session": self.attempts,
-                       **{field: sum(row["usage"][field] for row in self.rows) for field in
-                          ("input_tokens", "output_tokens", "cached_tokens")},
+                       **{field: sum(row["usage"].get(field, 0) for row in self.rows) for field in
+                          ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
+                           "reasoning_tokens")},
                        "cost_usd": float(run_cost), "unknown_billing_usd": float(unknown_cost)},
             "month_total_usd_before": float(month_before), "month_total_usd_after": float(month_after),
             "stop_reason": reason, "stop_detail": detail, "cumulative_cost_usd": float(run_cost),
             "resumed_from": self.args.resume, "seed": self.seed, "git_commit": self.commit,
+            "reps_cap": self.reps,
             "planned_calls": sum(1 if unit[0] != "D" else 35 for unit in self.order),
             "planned_responses": sum(1 if unit[0] != "D" else 10 for unit in self.order),
         }
@@ -297,7 +322,7 @@ class Experiment:
                     history = []
                     attempt = len(self.rows)
                     for identifier, variant, rep, turn, turns in calls_for(unit, self.probes, self.warmup, history):
-                        reply, price, ts = self.request(api, [self.system, *turns], sleep)
+                        reply, price, ts = self.request(api, [self.system_for(identifier), *turns], sleep)
                         row = {
                             "run_id": self.run_id, "persona_version": "v0.2", "probe_version": "v1",
                             "probe_id": identifier, "variant": variant, "rep": rep,

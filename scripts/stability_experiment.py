@@ -32,6 +32,10 @@ def parser():
     execute.add_argument("--i-know-month-cap", action="store_true")
     execute.add_argument("--dry-run", action="store_true")
     execute.add_argument("--resume")
+    execute.add_argument("--prompt", help="リポジトリ内のシステムプロンプト（既定は v3）")
+    execute.add_argument("--probe-set", choices=sorted(data.PROBE_SETS))
+    execute.add_argument("--rubric", choices=sorted(data.RUBRICS))
+    execute.add_argument("--reps", type=int, help="各問の回数の上限")
 
     commands.add_parser("check-key")
     for name in ("judge-pack", "judge-ingest", "add-concern", "hand-sheet", "calibrate", "summarize"):
