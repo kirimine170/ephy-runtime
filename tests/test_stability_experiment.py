@@ -474,11 +474,13 @@ def test_baseline_reps_one(tmp_path, options):
 def test_m1_needs_a_matching_rubric(tmp_path, options):
     with pytest.raises(ValueError, match="採点できません"):
         run(options("--dry-run", "--probe-set", "m1", "--rubric", "rubric-v1"), runs=tmp_path / "runs", clock=lambda: STAMP)
-    with pytest.raises(ValueError, match="--prompt"):
+    with pytest.raises(ValueError, match="--allow-no-relation-layer"):
         run(options("--dry-run", "--probe-set", "m1", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
-    result = run(options("--dry-run", "--probe-set", "m1", "--reps", "1", "--prompt", data.PROMPT.relative_to(data.ROOT).as_posix()),
+    result = run(options("--dry-run", "--probe-set", "m1", "--reps", "1", "--allow-no-relation-layer"),
                  runs=tmp_path / "runs", clock=lambda: STAMP)
     assert result["calls"] == 19
+    with pytest.raises(ValueError, match="1以上"):
+        run(options("--dry-run", "--reps", "0"), runs=tmp_path / "runs", clock=lambda: STAMP)
 
 
 def test_pack_checks_relation_digest(tmp_path, options):

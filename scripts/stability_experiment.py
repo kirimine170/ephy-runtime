@@ -36,6 +36,8 @@ def parser():
     execute.add_argument("--probe-set", choices=sorted(data.PROBE_SETS))
     execute.add_argument("--rubric", choices=sorted(data.RUBRICS))
     execute.add_argument("--reps", type=int, help="各問の回数の上限")
+    execute.add_argument("--allow-no-relation-layer", action="store_true",
+                         help="関係別の質問を関係層のないプロンプトで回す（基準を取るときだけ）")
 
     commands.add_parser("check-key")
     for name in ("judge-pack", "judge-ingest", "add-concern", "hand-sheet", "calibrate", "summarize"):

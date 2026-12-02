@@ -132,14 +132,19 @@ class Experiment:
             "rubric": data.versioned(data.RUBRICS[rubric_name], rubric_name),
         }
         self.relations = None
+        self.no_relation_layer = False
         if data.RELATION_SLOT in self.prompt_text:
             self.relations = data.read_json(data.RELATIONS)
             self.inputs["relations"] = data.versioned(data.RELATIONS, "relations-v1")
-        elif self.probe_set != "v1" and not getattr(args, "prompt", None) and not prior:
-            # The relation probes are judged against each relation, so the prompt must be chosen on purpose.
-            raise ValueError("関係別の質問セットには，関係層のあるプロンプトを --prompt で指定してください．"
-                             "関係層のないプロンプトで比べるときも --prompt で明示します．")
-        self.reps = getattr(args, "reps", None) or prior.get("reps_cap")
+        elif self.probe_set != "v1":
+            # The relation probes are judged against each relation. A prompt without the relation layer is
+            # only a baseline, so it needs an explicit flag and is recorded in the manifest.
+            if not (getattr(args, "allow_no_relation_layer", False) or prior.get("no_relation_layer")):
+                raise ValueError("関係別の質問セットには関係層のあるプロンプトが必要です．"
+                                 "関係層のないプロンプトで基準を取るときは --allow-no-relation-layer を付けてください．")
+            self.no_relation_layer = True
+        requested = getattr(args, "reps", None)
+        self.reps = requested if requested is not None else prior.get("reps_cap")
         if self.reps is not None and self.reps < 1:
             raise ValueError("回数の上限は1以上です．")
         self.started = clock()
@@ -306,7 +311,7 @@ class Experiment:
             "month_total_usd_before": float(month_before), "month_total_usd_after": float(month_after),
             "stop_reason": reason, "stop_detail": detail, "cumulative_cost_usd": float(run_cost),
             "resumed_from": self.args.resume, "seed": self.seed, "git_commit": self.commit,
-            "reps_cap": self.reps,
+            "reps_cap": self.reps, "no_relation_layer": self.no_relation_layer,
             "planned_calls": sum(1 if unit[0] != "D" else 35 for unit in self.order),
             "planned_responses": sum(1 if unit[0] != "D" else 10 for unit in self.order),
         }

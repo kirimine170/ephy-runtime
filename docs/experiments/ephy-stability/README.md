@@ -39,7 +39,7 @@ bin/sandbox-codex ephy-runtime exec '採点用フォルダの PROMPT.md を読�
 ## 2回目の実行（v4 と関係別の問）
 
 - `--prompt` でリポジトリ内のシステムプロンプトを選びます．v4 は `prompts/ephy_v4/ephy_layered_ja.v4.md` で，コア，関係，習慣，見本，安全の5層です．関係層は `{{relation_layer}}` の位置に `prompts/ephy_v4/relations.json` の設定を入れます．55問では既定の関係だけを使います．
-- `--probe-set m1` で関係別の19問（`datasets/stability/probes-m1.jsonl`）を使います．問ごとに関係層を入れ替えます．試走は M-D01，M-F02，M-P02，M-S03，M-Y03 です．
+- `--probe-set m1` で関係別の19問（`datasets/stability/probes-m1.jsonl`）を使います．問ごとに関係層を入れ替えます．試走は M-D01，M-F02，M-P02，M-S03，M-Y03 です．関係層のないプロンプト（v3 など）で基準を取るときは `--allow-no-relation-layer` を付けます．そのときも採点は各問の関係の設定で行うので，関係の観点は低く出ます．
 - `--rubric rubric-v2` は一人称を場面で判定します（フォーマルは「私」，カジュアルは「わたし」）．関係を正しく切り替えたタメ口は0点にしません．関係と境界の観点を加え，人格仕様 v0.3 で採点します．採点用には `persona-v0.3.md` と `rubric-v2.json` をコピーします．
 - `--reps` で各問の回数を制限します．1回だけの実行では H6 を計算できません．
 - 出力上限は `max_completion_tokens` で送ります．考える分のトークンも上限に含むので，推論型のモデルでは大きめにします．温度を変えられないモデルでは `--temperature 1` を指定します．
