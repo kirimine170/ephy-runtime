@@ -74,7 +74,9 @@ def build_pack(path):
         if manifest[name]["sha256"] != data.digest(data.inside(manifest[name]["path"]).read_bytes()):
             raise ValueError("実行時と採点時の入力ファイルが一致しません．")
     probes = data.probes_for(manifest)
-    relations = data.read_json(data.RELATIONS) if "relations" in manifest else None
+    # rubric-v2 judges every run against the relation table, so v3 runs carry the default relation too.
+    use_relations = "relations" in manifest or manifest["rubric"]["version"] != "rubric-v1"
+    relations = data.read_json(data.RELATIONS) if use_relations else None
     warmup = data.read_json(data.WARMUP)
     rows = response_rows(path)
     warm_history = {}
