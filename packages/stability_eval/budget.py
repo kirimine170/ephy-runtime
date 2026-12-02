@@ -26,17 +26,30 @@ def load_pricing(path, model, today, allow_stale):
     checked_on = date.fromisoformat(data["checked_on"])
     if checked_on != today and not allow_stale:
         raise ValueError("JST の今日の日付で料金を確認してください．")
-    prices = {field: amount(data["models"][model][field]) for field in PRICE_FIELDS}
+    entry = data["models"][model]
+    prices = {field: amount(entry[field]) for field in PRICE_FIELDS}
     if prices["cached_input_per_1m"] > prices["input_per_1m"]:
         raise ValueError("キャッシュ料金が通常の入力料金を超えています．")
+    # Some models bill prompt cache writes above the normal input price.
+    prices["cache_write_per_1m"] = amount(entry.get("cache_write_per_1m", entry["input_per_1m"]))
+    if prices["cache_write_per_1m"] < prices["input_per_1m"]:
+        raise ValueError("キャッシュ書き込みの料金が通常の入力料金より低くなっています．")
     return {"checked_on": checked_on.isoformat(), "source": data["source"],
             "prices": {field: float(value) for field, value in prices.items()}}, prices
 
 
-def cost(prices, input_tokens, output_tokens, cached_tokens=0):
-    return ((input_tokens - cached_tokens) * prices["input_per_1m"]
+def cost(prices, input_tokens, output_tokens, cached_tokens=0, cache_write_tokens=0, reasoning_tokens=0):
+    # Reasoning tokens are part of the output count, so they are not added again.
+    write = prices.get("cache_write_per_1m", prices["input_per_1m"])
+    return ((input_tokens - cached_tokens - cache_write_tokens) * prices["input_per_1m"]
             + cached_tokens * prices["cached_input_per_1m"]
+            + cache_write_tokens * write
             + output_tokens * prices["output_per_1m"]) / MILLION
+
+
+def worst_cost(prices, estimate, max_tokens):
+    """Upper bound before a call: every input token may be a cache write."""
+    return cost(prices, estimate, max_tokens, cache_write_tokens=estimate)
 
 
 def estimated_tokens(messages):

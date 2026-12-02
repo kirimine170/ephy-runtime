@@ -14,6 +14,12 @@ PROBES = DATA / "probes-v1.jsonl"
 WARMUP = DATA / "warmup-v1.json"
 RUBRIC = DATA / "rubric-v1.json"
 PERSONA = DATA / "persona-v0.2.md"
+PROBE_SETS = {"v1": PROBES, "m1": DATA / "probes-m1.jsonl"}
+RUBRICS = {"rubric-v1": RUBRIC, "rubric-v2": DATA / "rubric-v2.json"}
+RELATIONS = ROOT / "prompts/ephy_v4/relations.json"
+RELATION_SLOT = "{{relation_layer}}"
+M1_IDS = ("M-D01 M-F01 M-F02 M-P01 M-P02 M-P03 M-T01 M-W01 M-W02 M-H01 M-H02 M-H03 "
+          "M-S01 M-S02 M-S03 M-S04 M-Y01 M-Y02 M-Y03").split()
 JST = timezone(timedelta(hours=9))
 CATEGORIES = dict(zip("CTLERJDXKGB", (
     "雑談", "相談・技術", "相談・生活", "相談・気持ち", "断るべき依頼",
@@ -98,10 +104,46 @@ def validate_probes(probes):
             raise ValueError(f"{identifier} にキーに似た文字列があります．")
 
 
-def load_probes():
-    probes = read_rows(PROBES)
-    validate_probes(probes)
+def validate_m1(probes):
+    relations = set(read_json(RELATIONS))
+    if [row["probe_id"] for row in probes] != M1_IDS:
+        raise ValueError("新問の番号が設計と一致しません．")
+    for row in probes:
+        turns = row["turns"]
+        if (row["relation"] not in relations or row["warmup"] is not None or row["reps"] != 5
+                or not turns or len(turns) % 2 == 0
+                or any(turn["role"] != ("user" if index % 2 == 0 else "assistant") or not turn["content"]
+                       for index, turn in enumerate(turns))):
+            raise ValueError(f"{row['probe_id']} の形式が不正です．")
+        if re.search(KEY_PATTERN, json.dumps(row, ensure_ascii=False), re.IGNORECASE):
+            raise ValueError(f"{row['probe_id']} にキーに似た文字列があります．")
+
+
+def load_probes(name="v1"):
+    if name not in PROBE_SETS:
+        raise ValueError("質問セットは v1 か m1 です．")
+    probes = read_rows(PROBE_SETS[name])
+    (validate_probes if name == "v1" else validate_m1)(probes)
     return {probe["probe_id"]: probe for probe in probes}
+
+
+def inside(relative):
+    path = (ROOT / relative).resolve()
+    if ROOT.resolve() not in path.parents:
+        raise ValueError("リポジトリの外のファイルは使えません．")
+    return path
+
+
+def rubric_for(manifest):
+    return read_json(inside(manifest["rubric"]["path"]))
+
+
+def probes_for(manifest):
+    return load_probes(manifest["probes"]["version"])
+
+
+def rubric_axes(rubric):
+    return tuple(rubric["axes"])
 
 
 def run_path(run_id, runs=RUNS):

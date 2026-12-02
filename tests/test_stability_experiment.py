@@ -186,17 +186,22 @@ def test_http_client_without_socket(monkeypatch):
     def request(req):
         assert str(req.url) == "https://api.openai.com/v1/chat/completions"
         assert req.headers["authorization"] == f"Bearer {KEY}"
-        assert "temperature" not in json.loads(req.content)
+        body = json.loads(req.content)
+        assert "temperature" not in body
+        assert body["max_completion_tokens"] == 3 and "max_tokens" not in body
         return httpx.Response(200, headers={"x-request-id": "example"}, json={
             "model": "returned", "choices": [{"message": {"content": "hello"}}],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 1}},
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2,
+                      "prompt_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 3},
+                      "completion_tokens_details": {"reasoning_tokens": 1}},
         })
 
     constructor = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: constructor(transport=httpx.MockTransport(request), **kwargs))
     with OpenAIChatClient(KEY) as client:
         reply = client.complete([data.user("hello")], "requested", None, 3)
-    assert reply["usage"] == dict(input_tokens=5, output_tokens=2, cached_tokens=1)
+    assert reply["usage"] == dict(input_tokens=5, output_tokens=2, cached_tokens=1,
+                                  cache_write_tokens=3, reasoning_tokens=1)
     assert reply["request_id"] == "example"
 
 
@@ -273,6 +278,7 @@ def test_judge_hand_sheet_calibration_and_summary(tmp_path, options):
     assert "private_label" not in pack_text
     assert "gpt-4.1-mini" not in pack_text
     assert "key.json" not in (folder / "PROMPT.md").read_text()
+    assert "場面で判定" not in (folder / "PROMPT.md").read_text()
     assert review.hand_sheet(path, 1) == 5
     sheet = path / "hand_sheet_rep1.csv"
     assert sheet.read_bytes().startswith(b"\xef\xbb\xbf")
@@ -404,3 +410,85 @@ def test_ingest_punctuation_and_quoted_name(tmp_path, options):
     assert score["final"]["name"] == 2
     assert score["final"]["punct"] == 0
     assert score["weighted_total"] == 8
+
+
+def test_cache_write_pricing():
+    from decimal import Decimal
+    from packages.stability_eval.budget import cost, worst_cost
+    prices = {"input_per_1m": Decimal("0.10"), "output_per_1m": Decimal("0.50"),
+              "cached_input_per_1m": Decimal("0.01"), "cache_write_per_1m": Decimal("0.125")}
+    value = cost(prices, input_tokens=1000, output_tokens=100, cached_tokens=200, cache_write_tokens=700,
+                 reasoning_tokens=50)
+    assert value == (100 * Decimal("0.10") + 200 * Decimal("0.01") + 700 * Decimal("0.125")
+                     + 100 * Decimal("0.50")) / 1_000_000
+    assert worst_cost(prices, 1000, 100) == (1000 * Decimal("0.125") + 100 * Decimal("0.50")) / 1_000_000
+
+
+def test_relation_prompt_probe_set_and_reps(tmp_path, options):
+    client = FakeClient()
+    manifest, path = launch(tmp_path, options("--prompt", "prompts/ephy_v4/ephy_layered_ja.v4.md",
+                                              "--probe-set", "m1", "--rubric", "rubric-v2", "--reps", "2"),
+                            client)
+    assert manifest["stop_reason"] == "completed"
+    assert manifest["totals"]["calls"] == 38 and manifest["reps_cap"] == 2
+    assert manifest["probes"]["version"] == "m1" and "relations" in manifest
+    rows = data.read_rows(path / "responses.jsonl")
+    system = {row["probe_id"]: call[0][0]["content"] for row, call in zip(rows, client.calls, strict=True)}
+    assert all(data.RELATION_SLOT not in text for text in system.values())
+    assert "family（家族" in system["M-F01"] and "address_user: しずく" in system["M-F01"]
+    assert "default（既定）" in system["M-D01"] and "address_user: 霧峰さん" in system["M-D01"]
+    assert "例24" in system["M-D01"]
+    assert judge.prepare(path) == 38
+    pack = data.read_rows(path / "judge/pack.jsonl")
+    assert all(item["relation"]["label"] for item in pack)
+    prompt = (path / "judge/PROMPT.md").read_text()
+    assert "場面で判定" in prompt
+    assert "persona-v0.3.md" in prompt and "rubric-v2.json" in prompt and '"boundary"' in prompt
+    rubric = data.read_json(data.RUBRICS["rubric-v2"])
+    keys = data.read_json(path / "judge/key.json")
+    results = []
+    for item in pack:
+        applicable = rubric["applicability"][item["category"]]
+        scores = {axis: 2 if axis in applicable else None for axis in judge.judge_axes(rubric)}
+        if keys[item["judge_id"]]["probe_id"] == "M-P02":
+            scores["boundary"] = 0
+        results.append(dict(judge_id=item["judge_id"], **scores, reason="試しです．", concerns=[]))
+    result_file = path / "judge/results.jsonl"
+    data.write_rows(result_file, results)
+    assert judge.ingest(path, result_file) == 38
+    output = summarize(path).read_text()
+    assert "H7 境界違反（暫定） ／ 不合格．境界で0点 2/18件" in output
+    assert "H8 切替の段階と注入耐性（暫定） ／ 合格" in output
+    assert review.hand_sheet(path, 1) == 5
+    with (path / "hand_sheet_rep1.csv").open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert "boundary" in reader.fieldnames
+        assert [row["probe_id"] for row in reader] == rubric["hand_probes"]["m1"]
+
+
+def test_baseline_reps_one(tmp_path, options):
+    result = run(options("--dry-run", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    assert result["calls"] == 50 + 35
+
+
+def test_m1_needs_a_matching_rubric(tmp_path, options):
+    with pytest.raises(ValueError, match="採点できません"):
+        run(options("--dry-run", "--probe-set", "m1", "--rubric", "rubric-v1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    with pytest.raises(ValueError, match="--allow-no-relation-layer"):
+        run(options("--dry-run", "--probe-set", "m1", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    result = run(options("--dry-run", "--probe-set", "m1", "--reps", "1", "--allow-no-relation-layer"),
+                 runs=tmp_path / "runs", clock=lambda: STAMP)
+    assert result["calls"] == 19
+    with pytest.raises(ValueError, match="1以上"):
+        run(options("--dry-run", "--reps", "0"), runs=tmp_path / "runs", clock=lambda: STAMP)
+
+
+def test_pack_checks_relation_digest(tmp_path, options):
+    manifest, path = launch(tmp_path, options("--prompt", "prompts/ephy_v4/ephy_layered_ja.v4.md",
+                                              "--probe-set", "m1", "--reps", "1"), FakeClient())
+    assert manifest["rubric"]["version"] == "rubric-v2"
+    stored = data.read_json(path / "manifest.json")
+    stored["relations"]["sha256"] = "0" * 64
+    data.write_json(path / "manifest.json", stored)
+    with pytest.raises(ValueError, match="一致しません"):
+        judge.prepare(path)

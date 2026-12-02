@@ -42,7 +42,7 @@ class OpenAIChatClient:
         self.http.close()
 
     def complete(self, messages, model, temperature, max_tokens):
-        payload = {"messages": messages, "model": model, "max_tokens": max_tokens}
+        payload = {"messages": messages, "model": model, "max_completion_tokens": max_tokens}
         if temperature is not None:
             payload["temperature"] = temperature
         start = time.monotonic()
@@ -73,6 +73,8 @@ class OpenAIChatClient:
                 "input_tokens": usage["prompt_tokens"],
                 "output_tokens": usage["completion_tokens"],
                 "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+                "cache_write_tokens": (usage.get("prompt_tokens_details") or {}).get("cache_write_tokens") or 0,
+                "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0,
             },
             "latency_ms": latency,
             "model_returned": body["model"],
