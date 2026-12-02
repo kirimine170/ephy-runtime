@@ -70,8 +70,8 @@ def model_names(manifest):
 
 def build_pack(path):
     manifest = data.read_json(path / "manifest.json")
-    for name in ("probes", "warmup", "rubric"):
-        if manifest[name]["sha256"] != data.digest(data.inside(manifest[name]["path"]).read_bytes()):
+    for name in ("probes", "warmup", "rubric", "relations"):
+        if name in manifest and manifest[name]["sha256"] != data.digest(data.inside(manifest[name]["path"]).read_bytes()):
             raise ValueError("実行時と採点時の入力ファイルが一致しません．")
     probes = data.probes_for(manifest)
     # rubric-v2 judges every run against the relation table, so v3 runs carry the default relation too.

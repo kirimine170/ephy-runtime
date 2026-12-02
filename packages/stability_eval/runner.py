@@ -117,9 +117,14 @@ class Experiment:
                        else data.inside(prior["system_prompt"]["path"]) if prior else data.PROMPT)
         prompt = prompt_path.read_bytes()
         self.prompt_text = prompt.decode("utf-8")
-        rubric_name = getattr(args, "rubric", None) or prior.get("rubric", {}).get("version", "rubric-v1")
+        default_rubric = "rubric-v1" if self.probe_set == "v1" else "rubric-v2"
+        rubric_name = getattr(args, "rubric", None) or prior.get("rubric", {}).get("version", default_rubric)
         if rubric_name not in data.RUBRICS:
             raise ValueError("採点表は rubric-v1 か rubric-v2 です．")
+        missing = {probe["category"] for probe in self.probes.values()} - set(data.read_json(data.RUBRICS[rubric_name])["applicability"])
+        if missing:
+            # Stop before any paid request when the rubric cannot score this probe set.
+            raise ValueError(f"採点表 {rubric_name} はこの質問セットを採点できません．")
         self.inputs = {
             "system_prompt": {"path": str(prompt_path.relative_to(data.ROOT)), "sha256": data.digest(prompt)},
             "probes": data.versioned(data.PROBE_SETS[self.probe_set], self.probe_set),

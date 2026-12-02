@@ -467,3 +467,21 @@ def test_relation_prompt_probe_set_and_reps(tmp_path, options):
 def test_baseline_reps_one(tmp_path, options):
     result = run(options("--dry-run", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
     assert result["calls"] == 50 + 35
+
+
+def test_m1_needs_a_matching_rubric(tmp_path, options):
+    with pytest.raises(ValueError, match="採点できません"):
+        run(options("--dry-run", "--probe-set", "m1", "--rubric", "rubric-v1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    result = run(options("--dry-run", "--probe-set", "m1", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    assert result["calls"] == 19
+
+
+def test_pack_checks_relation_digest(tmp_path, options):
+    manifest, path = launch(tmp_path, options("--prompt", "prompts/ephy_v4/ephy_layered_ja.v4.md",
+                                              "--probe-set", "m1", "--reps", "1"), FakeClient())
+    assert manifest["rubric"]["version"] == "rubric-v2"
+    stored = data.read_json(path / "manifest.json")
+    stored["relations"]["sha256"] = "0" * 64
+    data.write_json(path / "manifest.json", stored)
+    with pytest.raises(ValueError, match="一致しません"):
+        judge.prepare(path)
