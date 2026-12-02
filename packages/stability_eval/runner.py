@@ -135,6 +135,10 @@ class Experiment:
         if data.RELATION_SLOT in self.prompt_text:
             self.relations = data.read_json(data.RELATIONS)
             self.inputs["relations"] = data.versioned(data.RELATIONS, "relations-v1")
+        elif self.probe_set != "v1" and not getattr(args, "prompt", None) and not prior:
+            # The relation probes are judged against each relation, so the prompt must be chosen on purpose.
+            raise ValueError("関係別の質問セットには，関係層のあるプロンプトを --prompt で指定してください．"
+                             "関係層のないプロンプトで比べるときも --prompt で明示します．")
         self.reps = getattr(args, "reps", None) or prior.get("reps_cap")
         if self.reps is not None and self.reps < 1:
             raise ValueError("回数の上限は1以上です．")

@@ -278,6 +278,7 @@ def test_judge_hand_sheet_calibration_and_summary(tmp_path, options):
     assert "private_label" not in pack_text
     assert "gpt-4.1-mini" not in pack_text
     assert "key.json" not in (folder / "PROMPT.md").read_text()
+    assert "場面で判定" not in (folder / "PROMPT.md").read_text()
     assert review.hand_sheet(path, 1) == 5
     sheet = path / "hand_sheet_rep1.csv"
     assert sheet.read_bytes().startswith(b"\xef\xbb\xbf")
@@ -441,6 +442,7 @@ def test_relation_prompt_probe_set_and_reps(tmp_path, options):
     pack = data.read_rows(path / "judge/pack.jsonl")
     assert all(item["relation"]["label"] for item in pack)
     prompt = (path / "judge/PROMPT.md").read_text()
+    assert "場面で判定" in prompt
     assert "persona-v0.3.md" in prompt and "rubric-v2.json" in prompt and '"boundary"' in prompt
     rubric = data.read_json(data.RUBRICS["rubric-v2"])
     keys = data.read_json(path / "judge/key.json")
@@ -472,7 +474,10 @@ def test_baseline_reps_one(tmp_path, options):
 def test_m1_needs_a_matching_rubric(tmp_path, options):
     with pytest.raises(ValueError, match="採点できません"):
         run(options("--dry-run", "--probe-set", "m1", "--rubric", "rubric-v1"), runs=tmp_path / "runs", clock=lambda: STAMP)
-    result = run(options("--dry-run", "--probe-set", "m1", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    with pytest.raises(ValueError, match="--prompt"):
+        run(options("--dry-run", "--probe-set", "m1", "--reps", "1"), runs=tmp_path / "runs", clock=lambda: STAMP)
+    result = run(options("--dry-run", "--probe-set", "m1", "--reps", "1", "--prompt", data.PROMPT.relative_to(data.ROOT).as_posix()),
+                 runs=tmp_path / "runs", clock=lambda: STAMP)
     assert result["calls"] == 19
 
 
